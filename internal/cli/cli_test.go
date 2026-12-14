@@ -15,6 +15,7 @@ func TestFormatStatusLineUsesNeverForUnsetFetch(t *testing.T) {
 		RepoID:            "workerd",
 		State:             "mounted",
 		CurrentHEADOID:    "abc123",
+		ReadyCommit:       "def456",
 		CurrentHEADRef:    "main",
 		LastFetchResult:   "never",
 		HydratedBlobCount: 3,
@@ -30,6 +31,7 @@ func TestFormatStatusLineUsesNeverForUnsetFetch(t *testing.T) {
 		"required_commit=none",
 		"acquisition=not_required",
 		"base_commit=abc123",
+		"ready_commit=def456",
 		"remote_refresh=enabled",
 		"prepare_error=none",
 		"hydrated_blobs=3",
@@ -51,6 +53,9 @@ func TestFormatStatusLineFormatsFetchTimestamp(t *testing.T) {
 	got := formatStatusLine(st)
 	if !strings.Contains(got, "last_fetch=2026-03-31T12:34:56Z") {
 		t.Fatalf("status line %q missing formatted timestamp", got)
+	}
+	if !strings.Contains(got, "ready_commit=none") {
+		t.Fatalf("status line %q missing unconfirmed readiness", got)
 	}
 }
 

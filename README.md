@@ -74,7 +74,7 @@ Check the state of a mounted repo with `status`:
 
 ```bash
 ./artifact-fs status --name workers-sdk
-# repo=workers-sdk state=mounted head=d4c61587... ref=main source_ref=refs/heads/main required_commit=none acquisition=not_required base_commit=d4c61587... remote_refresh=enabled ahead=0 behind=0 diverged=false last_fetch=2026-03-27T12:00:00Z result=ok prepare_error=none hydrated_blobs=42 hydrated_bytes=131072 overlay_dirty=false
+# repo=workers-sdk state=mounted head=d4c61587... ref=main source_ref=refs/heads/main required_commit=none acquisition=not_required base_commit=d4c61587... remote_refresh=enabled ahead=0 behind=0 diverged=false last_fetch=2026-03-27T12:00:00Z result=ok prepare_error=none hydrated_blobs=42 hydrated_bytes=131072 overlay_dirty=false ready_commit=d4c61587...
 ```
 
 | Field | Meaning |
@@ -85,12 +85,15 @@ Check the state of a mounted repo with `status`:
 | `required_commit` | Required source commit, or `none` |
 | `acquisition` | Historical acquisition evidence: `not_required`, `pending`, or `verified` |
 | `base_commit` | Commit backing the currently published filesystem generation |
+| `ready_commit` | Commit confirmed after overlay reconciliation and resolver activation, or `none` if unmounted or unconfirmed |
 | `remote_refresh` | Whether daemon and manual remote refreshes are enabled |
 | `ahead` / `behind` / `diverged` | Currently zero/false in one-shot CLI status output |
 | `prepare_error` | Last redacted preparation error, if any |
 | `hydrated_blobs` / `hydrated_bytes` | Blob count and bytes present in the local hydration cache |
 | `overlay_dirty` | `true` if the overlay contains created or modified files; delete-only overlays are not counted |
 | `last_fetch` / `result` | `FETCH_HEAD` modification time and `ok` when present; otherwise `never` |
+
+After a Git HEAD change, `base_commit` can advance while the mount is still switching. Before reading the new base, wait for `state=mounted` and `ready_commit` equal to the full target commit ID. Use a timeout in scripts. Local overlay changes can still mask base files and blobs are still fetched on demand.
 
 Hydration (blob downloading) is transparent: the file tree is visible immediately after mount, and reads block only until the requested blob is fetched. The daemon prioritizes code and manifests (`package.json`, `go.mod`, `README.md`) over binary files.
 

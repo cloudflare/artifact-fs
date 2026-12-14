@@ -329,6 +329,7 @@ func (s *Service) syncRepos(ctx context.Context) error {
 		}
 		if running {
 			s.retryRuntimeMount(rt)
+			s.recordReady(ctx, rt)
 			s.updateRuntimeRefresh(rt, repo.RefreshInterval, repo.RemoteRefreshDisabled)
 			s.restartRunningPrepareIfCurrent(ctx, repo, rt, alreadyPreparing)
 			continue
@@ -684,6 +685,9 @@ func (s *Service) Status(ctx context.Context, name string) (model.RepoRuntimeSta
 		dirty, _ := rt.overlay.DirtyCount(ctx)
 		rt.state.DirtyOverlay = dirty > 0
 		st := rt.state // copy under lock
+		if !rt.canReportReady() {
+			st.ReadyCommit = ""
+		}
 		blobCacheDir := rt.cfg.BlobCacheDir
 		s.mu.Unlock()
 		applyHydrationStats(&st, blobCacheDir)
@@ -1057,6 +1061,7 @@ func (s *Service) mountRepo(ctx context.Context, cfg model.RepoConfig) error {
 		rt.state.State = repoStateDegraded
 	}
 	s.startRuntime(rt)
+	s.recordReady(ctx, rt)
 	s.startRepoBackground(rt)
 
 	return nil
@@ -1538,8 +1543,9 @@ func (s *Service) completePreparedRuntime(ctx context.Context, cfg model.RepoCon
 	setHeadState(&rt.state, headOID, headRef, gen)
 	rt.state.State = repoStateMounted
 	rt.state.PrepareError = ""
-	s.mu.Unlock()
 	rt.gate.MarkReady()
+	s.mu.Unlock()
+	s.recordReady(ctx, rt)
 	s.startRepoBackground(rt)
 	return nil
 }
@@ -1566,10 +1572,10 @@ func (s *Service) applyPrepareState(ctx context.Context, cfg model.RepoConfig, s
 			s.mu.Unlock()
 			return nil
 		}
-		rt.cfg.PrepareState = state
 		rt.cfg.PrepareError = msg
 		rt.state.PrepareError = msg
 		if state != model.PrepareStateReady || applyReadyRuntime {
+			rt.cfg.PrepareState = state
 			rt.state.State = runtimeStateForPrepareState(state)
 		}
 		if rt.gate != nil {
@@ -1612,7 +1618,10 @@ func (s *Service) onHEADChanged(ctx context.Context, rt *repoRuntime) {
 	prevRef := rt.state.CurrentHEADRef
 	prevGen := rt.state.SnapshotGeneration
 	s.mu.Unlock()
-	if oid == prevOID {
+	// HEAD may have returned to the active commit after a different snapshot
+	// was published but failed reconciliation. Only skip an in-sync generation.
+	storedOID, storedRef, gen, stateErr := rt.snapshot.ReadState(ctx)
+	if oid == prevOID && stateErr == nil && storedOID == oid && gen == prevGen {
 		if ref == prevRef {
 			return
 		}
@@ -1624,7 +1633,6 @@ func (s *Service) onHEADChanged(ctx context.Context, rt *repoRuntime) {
 		s.mu.Unlock()
 		return
 	}
-	storedOID, storedRef, gen, stateErr := rt.snapshot.ReadState(ctx)
 	if stateErr != nil || storedOID != oid || storedRef != ref || gen == 0 {
 		var phase string
 		gen, phase, err = s.publishSnapshot(ctx, cfg, rt.snapshot, oid, ref)
@@ -1668,9 +1676,42 @@ func (s *Service) onHEADChanged(ctx context.Context, rt *repoRuntime) {
 		setHeadState(&rt.state, oid, ref, gen)
 	}
 	s.mu.Unlock()
+	s.recordReady(ctx, rt)
 	if err := rt.snapshot.PruneGenerations(ctx, min(prevGen, gen-1)); err != nil {
 		s.logger.Warn("snapshot generation cleanup failed", "repo", cfg.Name, "error", err)
 	}
+}
+
+// A remounted async placeholder can have a mount before its gate opens.
+// The caller holds s.mu.
+func (rt *repoRuntime) canReportReady() bool {
+	return rt.mfs != nil && !rt.detached && !rt.stopping && rt.state.State == repoStateMounted &&
+		(rt.gate == nil || rt.cfg.PrepareState == model.PrepareStateReady)
+}
+
+// A failed status write must not fail a mount or undo a resolver transition.
+// Leave the confirmation empty so the next registry sync will retry it.
+func (s *Service) recordReady(ctx context.Context, rt *repoRuntime) {
+	s.mu.Lock()
+	if !rt.canReportReady() || rt.state.ReadyCommit != "" {
+		s.mu.Unlock()
+		return
+	}
+	gen, name := rt.state.SnapshotGeneration, rt.cfg.Name
+	s.mu.Unlock()
+
+	confirmed, err := rt.snapshot.MarkReady(ctx, gen)
+	if err != nil {
+		s.logger.Warn("snapshot readiness update failed", "repo", name, "error", err)
+	}
+	if !confirmed {
+		return
+	}
+	s.mu.Lock()
+	if rt.state.SnapshotGeneration == gen {
+		rt.state.ReadyCommit = rt.state.CurrentHEADOID
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) scheduleHEADRetry(rt *repoRuntime) {
@@ -1846,6 +1887,9 @@ func (s *Service) readPersistedStatus(ctx context.Context, cfg model.RepoConfig)
 	if cfg.MetaDBPath != "" {
 		if snap, err := snapshot.New(ctx, cfg.MetaDBPath); err == nil {
 			st.CurrentHEADOID, st.CurrentHEADRef, st.SnapshotGeneration, _ = snap.ReadState(ctx)
+			if st.State == repoStateMounted {
+				st.ReadyCommit, _ = snap.ReadyCommit(ctx)
+			}
 			snap.Close()
 		}
 	}
@@ -2128,6 +2172,7 @@ func newRuntimeState(repoID model.RepoID, headOID string, headRef string, gen in
 
 func setHeadState(st *model.RepoRuntimeState, oid string, ref string, gen int64) {
 	st.CurrentHEADOID = oid
+	st.ReadyCommit = ""
 	st.CurrentHEADRef = ref
 	st.SnapshotGeneration = gen
 }
