@@ -356,7 +356,7 @@ func (s *Store) cloneBlobless(ctx context.Context, cfg model.RepoConfig, extraEn
 	if err := os.Rename(filepath.Join(target, ".git"), cfg.GitDir); err != nil {
 		return err
 	}
-	s.invalidateBatchPool(cfg.GitDir)
+	s.CloseBatchPool(cfg.GitDir)
 	return nil
 }
 
@@ -464,7 +464,7 @@ func (s *Store) PrepareSource(ctx context.Context, cfg model.RepoConfig, require
 		return model.PreparedSource{}, err
 	}
 	candidateGitDir = ""
-	s.invalidateBatchPool(cfg.GitDir)
+	s.CloseBatchPool(cfg.GitDir)
 	prepared.Acquired = true
 	return prepared, nil
 }
@@ -602,7 +602,9 @@ func installGitDir(candidate string, destination string) error {
 	return nil
 }
 
-func (s *Store) invalidateBatchPool(gitDir string) {
+// CloseBatchPool stops the persistent cat-file processes for gitDir.
+// A later read opens a fresh pool.
+func (s *Store) CloseBatchPool(gitDir string) {
 	s.mu.Lock()
 	pool := s.pools[gitDir]
 	delete(s.pools, gitDir)

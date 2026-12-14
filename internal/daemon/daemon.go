@@ -2224,8 +2224,15 @@ func (s *Service) unmount(id model.RepoID) error {
 		return err
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.running, id)
-	s.mu.Unlock()
+	// Multiple mounts can share one Git directory and its cat-file pool.
+	for _, other := range s.running {
+		if other.cfg.GitDir == rt.cfg.GitDir {
+			return nil
+		}
+	}
+	s.git.CloseBatchPool(rt.cfg.GitDir)
 	return nil
 }
 

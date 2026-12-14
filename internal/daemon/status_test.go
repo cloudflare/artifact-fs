@@ -7,9 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -217,6 +220,57 @@ func TestStopRuntimeKeepsWorkersAliveWhenUnmountFails(t *testing.T) {
 	}
 	if err := runtimeCtx.Err(); err != nil {
 		t.Fatalf("runtime context canceled after failed unmount: %v", err)
+	}
+}
+
+func TestUnmountReapsBatchProcessAfterLastGitDirUser(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	svc, err := New(ctx, root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	dir := filepath.Join(root, "shared.git")
+	runCmd(t, "git", "init", "--bare", dir)
+	oid := strings.TrimSpace(runCmdOutput(t, "git", "--git-dir", dir, "hash-object", "-w", "--stdin"))
+
+	// Record the real cat-file PID without relying on process listings or sleeps.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AFS_TEST_GIT", git)
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := "#!/bin/sh\necho $$ > \"$GIT_DIR/pid\"\nexec \"$AFS_TEST_GIT\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(root, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []model.RepoID{"first", "second"} {
+		svc.startRuntime(&repoRuntime{cfg: model.RepoConfig{ID: id, GitDir: dir}})
+	}
+	if _, err := svc.git.ReadBlob(ctx, svc.running["first"].cfg, oid, 1); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.unmount("first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("shared cat-file process unavailable: %v", err)
+	}
+	if err := svc.unmount("second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("cat-file still present after last unmount: kill(pid, 0) = %v", err)
 	}
 }
 
