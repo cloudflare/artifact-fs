@@ -60,6 +60,7 @@ type RepoConfig struct {
 type RepoRuntimeState struct {
 	RepoID                RepoID
 	CurrentHEADOID        string
+	ReadyCommit           string
 	CurrentHEADRef        string
 	SnapshotGeneration    int64
 	LastFetchAt           time.Time

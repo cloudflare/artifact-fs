@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/artifact-fs/internal/fusefs"
+	"github.com/cloudflare/artifact-fs/internal/meta"
 	"github.com/cloudflare/artifact-fs/internal/model"
 	"github.com/cloudflare/artifact-fs/internal/overlay"
+	"github.com/cloudflare/artifact-fs/internal/snapshot"
 )
 
 func TestVerifiedSourceStatusAndRefreshPolicy(t *testing.T) {
@@ -69,6 +72,133 @@ func TestRequiredCommitIgnoresHEADWatcher(t *testing.T) {
 	service.onHEADChanged(context.Background(), runtime)
 	if runtime.state.CurrentHEADOID != requiredCommit || runtime.state.SnapshotGeneration != 1 {
 		t.Fatalf("fixed base changed: %+v", runtime.state)
+	}
+}
+
+func TestPersistedStatusWaitsForResolverTransition(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	svc, err := New(ctx, root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	cfg := model.RepoConfig{ID: "repo", Name: "repo", Enabled: true, RefreshInterval: time.Minute}
+	svc.fillPaths(&cfg)
+	runCmd(t, "git", "init", "--bare", cfg.GitDir)
+	tree := strings.TrimSpace(runCmdOutput(t, "git", "--git-dir", cfg.GitDir, "mktree"))
+	commit := func(message string) string {
+		t.Helper()
+		oid := strings.TrimSpace(runCmdOutput(t, "git", "--git-dir", cfg.GitDir, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", message))
+		runCmd(t, "git", "--git-dir", cfg.GitDir, "update-ref", "HEAD", oid)
+		return oid
+	}
+	snap, err := snapshot.New(ctx, cfg.MetaDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov, err := overlay.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.registry.AddRepo(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = svc.registry.GetRepo(ctx, cfg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := &blockingMountedFS{started: make(chan context.Context, 1), release: make(chan struct{})}
+	rt := &repoRuntime{
+		cfg: cfg, ctx: ctx, snapshot: snap, overlay: ov, mfs: mount,
+		state:    model.RepoRuntimeState{State: repoStateMounted},
+		resolver: &fusefs.Resolver{Snapshot: snap, Overlay: ov},
+	}
+	svc.startRuntime(rt)
+	defer close(mount.release)
+	// Use the root mount for the one-shot reader's mount check only.
+	cfg.MountPath = "/"
+	a := commit("first")
+	svc.onHEADChanged(ctx, rt)
+	first := rt.resolver.Generation()
+	reader := &Service{}
+	if st := reader.readPersistedStatus(ctx, cfg); st.ReadyCommit != a {
+		t.Fatalf("initial ready commit = %q, want %q", st.ReadyCommit, a)
+	}
+	b := commit("second")
+
+	// Let the watcher publish B, but hold the resolver at A until status is read.
+	done := make(chan struct{})
+	var pending model.RepoRuntimeState
+	_ = rt.resolver.Transition(func() error {
+		go func() {
+			defer close(done)
+			svc.onHEADChanged(ctx, rt)
+		}()
+		waitFor(t, 5*time.Second, func() bool {
+			oid, _, _, err := snap.ReadState(ctx)
+			return err == nil && oid == b
+		})
+		pending = reader.readPersistedStatus(ctx, cfg)
+		return nil
+	})
+	<-done
+	if pending.CurrentHEADOID != b || pending.ReadyCommit != "" || pending.SnapshotGeneration == first {
+		t.Fatalf("while B is published but A is still active, got %+v", pending)
+	}
+	if st := reader.readPersistedStatus(ctx, cfg); st.ReadyCommit != b || st.SnapshotGeneration != rt.resolver.Generation() {
+		t.Fatalf("after activating B, got %+v", st)
+	}
+	// The watcher can return to B after publishing A but failing to activate it.
+	// A delayed acknowledgement for B must not mark the pending tree ready.
+	if _, err := snap.PublishGeneration(ctx, a, "main", nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := snap.MarkReady(ctx, rt.resolver.Generation()); err != nil || ok {
+		t.Fatalf("late acknowledgement accepted = %t, err = %v", ok, err)
+	}
+	svc.onHEADChanged(ctx, rt)
+	if st := reader.readPersistedStatus(ctx, cfg); st.CurrentHEADOID != b || st.ReadyCommit != b {
+		t.Fatalf("after returning to B, got %+v", st)
+	}
+
+	// Losing the confirmation must not break an otherwise successful switch.
+	db, err := meta.OpenDB(cfg.MetaDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER reject_ready BEFORE INSERT ON repo_state
+		WHEN NEW.key='ready_oid' BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	c := commit("third")
+	svc.onHEADChanged(ctx, rt)
+	if st := reader.readPersistedStatus(ctx, cfg); st.ReadyCommit != "" || st.CurrentHEADOID != c || st.SnapshotGeneration != rt.resolver.Generation() {
+		t.Fatalf("after failed readiness write, got %+v", st)
+	}
+	if _, err := db.Exec("DROP TRIGGER reject_ready"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.syncRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := reader.readPersistedStatus(ctx, cfg); st.ReadyCommit != c {
+		t.Fatalf("after retry, got %+v", st)
+	}
+	cfg.MountPath = root
+	if st := reader.readPersistedStatus(ctx, cfg); st.ReadyCommit != "" {
+		t.Fatalf("unmounted repo reported ready commit %q", st.ReadyCommit)
+	}
+
+	// A remounted placeholder can be mounted before its prepare gate opens.
+	rt.gate = fusefs.NewReadyGate(false)
+	rt.cfg.PrepareState = model.PrepareStatePreparing
+	if err := svc.setPrepareStateBeforeReadyGate(ctx, rt.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := svc.Status(ctx, cfg.Name); err != nil || st.ReadyCommit != "" {
+		t.Fatalf("before opening the prepare gate, got %+v, err = %v", st, err)
 	}
 }
 

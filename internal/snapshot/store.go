@@ -89,6 +89,10 @@ func (s *Store) PublishGeneration(ctx context.Context, headOID string, ref strin
 	if err := upsertState(ctx, tx, "head_ref", ref); err != nil {
 		return 0, err
 	}
+	// Publishing a tree and activating it in the mount are separate steps.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM repo_state WHERE key='ready_oid'`); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -124,6 +128,24 @@ func (s *Store) ReadState(ctx context.Context) (headOID, headRef string, generat
 	headOID, _, _ = stateValue(ctx, s.db, "head_oid")
 	headRef, _, _ = stateValue(ctx, s.db, "head_ref")
 	return headOID, headRef, gen, nil
+}
+
+// MarkReady confirms only the generation the resolver actually activated.
+// A newer publication must not inherit a late acknowledgement.
+func (s *Store) MarkReady(ctx context.Context, generation int64) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO repo_state(key,value)
+		SELECT 'ready_oid', value FROM repo_state WHERE key='head_oid'
+		AND (SELECT value FROM repo_state WHERE key='current_generation')=?`, fmt.Sprint(generation))
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) ReadyCommit(ctx context.Context) (string, error) {
+	oid, _, err := stateValue(ctx, s.db, "ready_oid")
+	return oid, err
 }
 
 func (s *Store) UpdateHEADRef(ctx context.Context, ref string) error {
